@@ -168,3 +168,26 @@ test('health check cannot clear an unresolved submission or context barrier',()=
  const s=createSessionState();s.preparePrompt(human);const ticket=s.commitPrompt(human);s.pauseCurrent('inspection.timeout',true);assert(!s.healthRestored());s.finishPrompt(ticket);assert(s.healthRestored());
  s.pauseCurrent('context.blocked',true);assert(!s.healthRestored());
 });
+test('clean inspectAndTransform scans original result once when redact rules are active',()=>{
+ let reads=0;
+ const payload={result:{filePath:'/synthetic/engine.go',get originalFile(){reads++;return 'package kernel\nfunc Run() error { return nil }\n';}}};
+ const d=compile(config()).inspectAndTransform(payload,'tool.result','Edit');
+ assert.equal(d.kind,'pass');
+ assert.equal(reads,1);
+});
+test('deferred redact hit yields to later blocking rule, preserves observe rules, and fails closed on later faults',()=>{
+ const c=config();
+ c.rules.push({id:'custom.observe',enabled:true,sources:['tool.result'],action:'observe',detector:{kind:'exact',values:['OBSERVE_TAG'],caseSensitive:true}});
+ const engine=compile(c);
+ const blockedLater=engine.inspectAndTransform({first:'peer=203.0.113.17',second:'password=sY9!nT4_hE7#tI2-cK8'},'tool.result','Bash');
+ assert.equal(blockedLater.kind,'withhold');
+ assert.equal(blockedLater.rule,'security.credentials');
+ const redacted=engine.inspectAndTransform(wrap('peer=203.0.113.17\nOBSERVE_TAG'),'tool.result','Bash');
+ assert.equal(redacted.kind,'redacted');
+ assert.deepEqual(redacted.observed,['custom.observe']);
+ const cycle={peer:'203.0.113.17'};cycle.later=cycle;
+ const faultAfterRedact=engine.inspectAndTransform(cycle,'tool.result','Bash');
+ assert.equal(faultAfterRedact.kind,'withhold');
+ assert.equal(faultAfterRedact.rule,'inspection.failed');
+ assert.equal(faultAfterRedact.reason,'inspection.invalid-structure');
+});

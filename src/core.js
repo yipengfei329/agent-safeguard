@@ -64,10 +64,11 @@ export function compile(config=defaults,options={}){
   const limits={...config.limits},version=config.ruleSetVersion;
   const labels=createIPLabels(),redactions=rules.filter(r=>r.action==='redact');
   const selected=(r,source,tool)=>r.sources.includes(source)&&(!r.tools||r.tools.includes(tool));
-  function scan(value,source='tool.result',tool='',deadline=Date.now()+100,skipRedact=false){
+  const INSPECTION_BUDGET_MS=200;
+  function scan(value,source='tool.result',tool='',deadline=Date.now()+INSPECTION_BUDGET_MS,deferRedact=false){
     try {
       const observed=new Set();let operations=0;const budget=()=>{if((++operations&31)===0&&Date.now()>deadline)throw Error('inspection.timeout');};
-      let bytes=0,nodes=0,textCount=0;const seen=new Set();const active=rules.filter(r=>selected(r,source,tool)&&(!skipRedact||r.action!=='redact'));
+      let bytes=0,nodes=0,textCount=0,deferred=null;const seen=new Set();const active=rules.filter(r=>selected(r,source,tool));
       function text(s,decode=0,key="",simulator=false){
         const textIndex=++textCount;
         bytes+=encoder.encode(s).length;if(bytes>limits.maxTextBytes)throw Error('inspection.text-limit');
@@ -78,6 +79,7 @@ export function compile(config=defaults,options={}){
         const normalized=/\\u[0-9a-f]{4}|\x1b\[/i.test(s)?s.replace(/\\u([0-9a-f]{4})/gi,(_,v)=>String.fromCharCode(parseInt(v,16))).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,''):s;
         let ips,deviceText;const syntax={recordLocation:options.diagnostics===true};
         for(const r of active){
+          if(deferRedact&&deferred&&r.action==='redact')continue;
           budget();syntax.match=null;const d=r.detector;let hit=false,reason=null;
           if(d.kind==='ip') {ips??=addresses(normalized);hit=ips.some(ip=>!matchesRanges(ip,r.exclusions,budget)&&(d.mode==='any'||(d.mode==='country'?geo.lookup(ip)===1:matchesRanges(ip,r.ranges,budget))));}
           if(d.kind==='exact')hit=d.values.some(v=>{budget();return d.caseSensitive?normalized.includes(v):normalized.toLowerCase().includes(v.toLowerCase());});
@@ -91,7 +93,9 @@ export function compile(config=defaults,options={}){
           if(hit&&r.action!=='observe'){
             let location;
             if(syntax.match){let line=1,at=-1;while((at=normalized.indexOf('\n',at+1))>=0&&at<syntax.match.offset){budget();line++;}location={textIndex,line,field:syntax.match.field};}
-            return {blocked:true,rule:r.id,...(reason?{reason}:{}),...(location?{location}:{})};
+            const match={blocked:true,rule:r.id,...(reason?{reason}:{}),...(location?{location}:{})};
+            if(deferRedact&&r.action==='redact'){deferred=match;continue;}
+            return match;
           }if(hit)observed.add(r.id);
         }
         if(source==='tool.input'&&redactions.length>0&&labels.size()>0&&normalized.includes('[IP_')){
@@ -122,19 +126,22 @@ export function compile(config=defaults,options={}){
         }
         seen.delete(v);return null;
       }
-      const result=visit(value);if(Date.now()>deadline)return failure('inspection.timeout');return result||{blocked:false,observed:[...observed]};
+      const result=visit(value);if(Date.now()>deadline)return failure('inspection.timeout');
+      if(result)return result;
+      if(deferred)return {...deferred,redact:true,observed:[...observed]};
+      return {blocked:false,observed:[...observed]};
     }catch(error){return failure(['inspection.timeout','inspection.text-limit','inspection.node-limit','inspection.depth-limit','inspection.invalid-structure','inspection.unsupported'].includes(error?.message)?error.message:'inspection.exception');}
   }
   return {version,geoip:geo?.metadata??null,recovery:config.schemaVersion===2?config.policy.recovery:'session-lock',hasSource(source){return rules.some(r=>r.sources.includes(source));},scan,
     inspectAndTransform(value,source='tool.result',tool=''){
-      const deadline=Date.now()+100;
+      const deadline=Date.now()+INSPECTION_BUDGET_MS;
       if(!redactions.some(r=>selected(r,source,tool))){const r=scan(value,source,tool,deadline);return r.blocked?{kind:'withhold',...r}:{kind:'pass',observed:r.observed};}
       // Every blocking rule sees the original, before any value is replaced.
-      const original=scan(value,source,tool,deadline,true);
-      if(original.blocked)return {kind:'withhold',...original};
-      const probe=scan(value,source,tool,deadline);
-      if(!probe.blocked)return {kind:'pass',observed:original.observed};
-      if(probe.rule==='inspection.failed')return {kind:'withhold',...probe};
+      // Single pass: blocking rules short-circuit immediately while redact hits
+      // are deferred until all blocking rules finish inspecting the original.
+      const probe=scan(value,source,tool,deadline,true);
+      if(!probe.blocked)return {kind:'pass',observed:probe.observed};
+      if(!probe.redact)return {kind:'withhold',...probe};
       try{
         const active=redactions.filter(r=>selected(r,source,tool));
         const matches=ip=>active.some(r=>!matchesRanges(ip,r.exclusions,()=>{})&&(r.detector.mode==='any'||(r.detector.mode==='country'?geo.lookup(ip)===1:matchesRanges(ip,r.ranges,()=>{}))));
@@ -142,7 +149,7 @@ export function compile(config=defaults,options={}){
         if(!changed.count)return {kind:'withhold',blocked:true,rule:probe.rule,reason:'redaction.unsupported'};
         const checked=scan([changed.value,REDACTION_NOTICE],source,tool,deadline);
         if(checked.blocked)return {kind:'withhold',...checked,reason:checked.reason||'redaction.residual'};
-        return {kind:'redacted',value:changed.value,notice:REDACTION_NOTICE,count:changed.count,observed:original.observed};
+        return {kind:'redacted',value:changed.value,notice:REDACTION_NOTICE,count:changed.count,observed:probe.observed};
       }catch(error){
         const fallback=['redaction.ambiguous-json','redaction.sensitive-key','redaction.unsupported'];
         const faults=['redaction.capacity','redaction.match-limit','inspection.timeout','inspection.text-limit','inspection.structure-limit'];
