@@ -63,7 +63,8 @@ test('source string decoding keeps offsets and does not treat escaping as entrop
 });
 test('new lexical paths cooperate with failure budgets and expose no secret in reasons',()=>{
   assert.throws(()=>credentialReason('interface Options { token: "kind"; }','',()=>{throw Error('BUDGET');}));
-  assert.equal(engine.scan('type X = {'+'{'.repeat(65)+'token: "kind"'+'}'.repeat(66)).rule,'inspection.failed');
+  assert.equal(engine.scan('type X = {'+'{'.repeat(65)+'token: "kind"'+'}'.repeat(66)).blocked,false);
+  assert.equal(engine.scan('type X = {'+'{'.repeat(65)+`token: "${secret}"`+'}'.repeat(66)).rule,'security.credentials');
   assert.equal(credentialReason(`token="${secret}"`),'literal-value');
 });
 for(const [id,,value] of formatProbes)test(id,()=>assert.equal(engine.scan(value).rule,'security.credentials'));

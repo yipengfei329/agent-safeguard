@@ -46,15 +46,15 @@ export function typeFieldOffsets(text,budget=()=>{},context) {
           // starts matter. Native regex search skips ordinary type words and
           // punctuation without dispatching one JS iteration per source token.
           bodyTokens.lastIndex=cursor;depth=1;candidates=[];
-          let body;
+          let body,overflow=false;
           while((body=bodyTokens.exec(text))!==null){
             budget();const value=body[0];
-            if(value==='{'){if(++depth>64)throw Error('TYPE_DEPTH_LIMIT');}
+            if(value==='{'){if(++depth>64){overflow=true;break;}}
             else if(value==='}'){
               if(--depth===0){for(const at of candidates)fields.add(at);break;}
             }else if(!value.startsWith('//')&&!value.startsWith('/*'))candidates.push(body.index);
           }
-          if(!body)break; // Incomplete bodies grant no exemption.
+          if(!body||overflow)break; // Incomplete or overly nested bodies grant no exemption.
           cursor=bodyTokens.lastIndex;boundary=true;
         }
         pending=null;

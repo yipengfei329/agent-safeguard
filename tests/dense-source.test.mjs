@@ -55,3 +55,23 @@ test('type header search handles long whitespace gaps and resumes after ordinary
  const trailing='interface Fields { token: string; }\nconst token="'+secret+'";';
  const fields=typeFieldOffsets(trailing);assert.ok(fields.has(trailing.indexOf('token:')));assert.equal(fields.has(trailing.lastIndexOf('token=')),false);
 });
+test('unclosed or overly nested type bodies abandon exemption without failing inspection',()=>{
+ const headers=['10:interface SyntheticLocal {',...Array.from({length:70},(_,i)=>`${20+i}:fun syntheticOp${i}(key: String): Unit {`)].join('\n');
+ assert.equal(typeFieldOffsets(headers).size,0);
+ const engine=compile();
+ assert.equal(engine.scan(headers).blocked,false);
+ const mixed='interface Prior { token: string; }\n'+headers+'\ninterface After { token: string; hostname: string; device_id: string; }';
+ const fields=typeFieldOffsets(mixed);
+ assert.ok(fields.has(mixed.indexOf('token:')));
+ assert.equal(fields.has(mixed.lastIndexOf('token:')),false);
+ assert.equal(fields.has(mixed.lastIndexOf('hostname:')),false);
+ assert.equal(fields.has(mixed.lastIndexOf('device_id:')),false);
+ for(const [tail,rule] of [
+  [`\ntoken: "${secret}"`,'security.credentials'],
+  [`\nconst token = "${secret}"`,'security.credentials'],
+  [`\n{"token":"${secret}"}`,'security.credentials'],
+  [`\n-----BEGIN PRIVATE KEY-----`,'security.credentials'],
+  [`\ndevice_id: "SYNTHETIC456789"`,'identity.device'],
+  [`\nhostname: "SyntheticHost"`,'identity.environment'],
+ ])assert.equal(engine.scan(headers+tail).rule,rule,tail);
+});
