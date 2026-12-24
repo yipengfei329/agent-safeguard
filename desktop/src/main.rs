@@ -669,7 +669,7 @@ impl Desktop {
                                     .gap_2()
                                     .when(!is_attention && replacements > 0, |this| {
                                         this.child(appearance::pill(
-                                            format!("已脱敏 {replacements} 处 IP"),
+                                            format!("已自动脱敏 {replacements} 处"),
                                             Tone::Accent,
                                         ))
                                     })
@@ -902,7 +902,7 @@ impl Desktop {
                 .into_any_element();
         };
 
-        if !d.is_modern() {
+        if !d.is_dual_mode() {
             content = content.child(
                 div()
                     .flex()
@@ -917,24 +917,130 @@ impl Desktop {
                         div()
                             .text_size(px(13.))
                             .text_color(rgb(appearance::TEXT))
-                            .child("当前规则为旧版格式，升级后支持暂停后发新消息恢复与公网 IP 自动脱敏。"),
+                            .child("当前规则为旧版格式，升级后支持「自动脱敏 / 严格阻断」双模式一键切换，全规则自动脱敏不中断 Claude 执行。"),
                     )
                     .child(
-                        Button::new("upgrade-modern-redact")
+                        Button::new("upgrade-dual-mode")
                             .primary()
                             .small()
-                            .label("一键升级")
+                            .label("升级双模式")
                             .disabled(self.busy || self.edit)
                             .on_click(cx.listener(|s, _, w, cx| {
-                                s.work(w, cx, |m| {
-                                    let upgraded = m.recovery_draft(true)?;
-                                    m.commit_document(upgraded)
-                                        .map(|doc| Outcome::Saved(doc, "已升级规则格式（新会话生效）"))
-                                });
+                                if let Some(mut next) = s.draft.clone() {
+                                    if next.set_protection_mode("redact").is_ok() {
+                                        s.commit_next(
+                                            next,
+                                            "已升级为双模式（默认自动脱敏，新会话生效）",
+                                            w,
+                                            cx,
+                                        );
+                                    }
+                                }
                             })),
                     ),
             );
         }
+
+        let current_mode = d.protection_mode();
+        let is_redact_mode = current_mode == "redact";
+        content = content.child(
+            div()
+                .v_flex()
+                .gap_2()
+                .p_4()
+                .rounded_lg()
+                .bg(rgb(appearance::SURFACE))
+                .border_1()
+                .border_color(rgb(appearance::BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(appearance::TEXT))
+                                        .child("处置模式"),
+                                )
+                                .child(appearance::pill(
+                                    if is_redact_mode {
+                                        "自动脱敏"
+                                    } else {
+                                        "严格阻断"
+                                    },
+                                    if is_redact_mode {
+                                        Tone::Accent
+                                    } else {
+                                        Tone::Warning
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("mode-select-redact")
+                                        .small()
+                                        .when(is_redact_mode, |b| b.primary())
+                                        .when(!is_redact_mode, |b| b.ghost())
+                                        .label("自动脱敏模式")
+                                        .disabled(self.busy || self.edit || is_redact_mode)
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            if let Some(mut next) = s.draft.clone() {
+                                                if next.set_protection_mode("redact").is_ok() {
+                                                    s.commit_next(
+                                                        next,
+                                                        "已切换为自动脱敏模式（新会话生效）",
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mode-select-block")
+                                        .small()
+                                        .when(!is_redact_mode, |b| b.primary())
+                                        .when(is_redact_mode, |b| b.ghost())
+                                        .label("严格阻断模式")
+                                        .disabled(self.busy || self.edit || !is_redact_mode)
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            if let Some(mut next) = s.draft.clone() {
+                                                if next.set_protection_mode("block").is_ok() {
+                                                    s.commit_next(
+                                                        next,
+                                                        "已切换为严格阻断模式（新会话生效）",
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(appearance::MUTED))
+                        .child(if is_redact_mode {
+                            "遇到敏感信息（公网 IP、密钥 Token、连接串密码、设备标识、本机主机名、自定义敏感词与内网域名）时，在工具输出中自动替换为 [SECRET_1] / [IP_1] 等代号，不打断 Claude 继续执行，并阻止将代号写回文件。"
+                        } else {
+                            "遇到任何命中的敏感信息时，立即在本地扣留结果并暂停 Claude 当前轮次执行，等待你发送下一条安全指令后恢复。"
+                        }),
+                ),
+        );
 
         // Built-in & Local Identity Section
         let local_status = d.local_identity_status();
@@ -1564,18 +1670,37 @@ impl Desktop {
                             .text_color(rgb(appearance::MUTED))
                             .child("未命中任何规则"),
                     ),
-                Ok(res) if res.kind == "redacted" => div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .pt_1()
-                    .child(appearance::pill("自动脱敏", Tone::Accent))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(appearance::MUTED))
-                            .child(format!("将替换 {} 处公网 IP 为 [IP_1] 后放行", res.count)),
-                    ),
+                Ok(res) if res.kind == "redacted" => {
+                    let rule_name = self.rule_id_label(res.rule.as_deref().unwrap_or(""));
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .pt_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(appearance::pill("自动脱敏", Tone::Accent))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(appearance::TEXT))
+                                        .child(format!(
+                                            "命中「{rule_name}」，将自动替换 {} 处敏感内容为代号并继续执行",
+                                            res.count
+                                        )),
+                                ),
+                        )
+                        .when_some(res.preview.as_deref(), |this, preview| {
+                            this.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(appearance::MUTED))
+                                    .child(format!("脱敏后预览：{preview}")),
+                            )
+                        })
+                }
                 Ok(res) => {
                     let rule_name = self.rule_id_label(res.rule.as_deref().unwrap_or(""));
                     div()
@@ -1583,12 +1708,12 @@ impl Desktop {
                         .items_center()
                         .gap_2()
                         .pt_1()
-                        .child(appearance::pill("拦截", Tone::Warning))
+                        .child(appearance::pill("严格阻断", Tone::Warning))
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(rgb(appearance::TEXT))
-                                .child(format!("命中「{rule_name}」，结果将扣留在本机")),
+                                .child(format!("命中「{rule_name}」，结果将扣留在本机并暂停本轮")),
                         )
                 }
                 Err(code) => div()

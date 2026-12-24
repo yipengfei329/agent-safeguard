@@ -80,7 +80,7 @@ export function syncLocalIdentityConfig(config,values,{disableGenericEnvironment
     id:'personal.local-identity',
     enabled:true,
     sources,
-    action:'block',
+    action:out.schemaVersion===3?'inherit':'block',
     detector:{kind:'exact',values:clean,caseSensitive:false},
   };
   const index=out.rules.findIndex(r=>r.id==='personal.local-identity');

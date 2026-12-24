@@ -6,11 +6,19 @@ Local sensitive information protection for coding agents. Currently supports Cla
 
 [MIT License](LICENSE) · [GitHub](https://github.com/yipengfei329/agent-safeguard)
 
-面向编程智能体的本地敏感信息防护项目，目前已实现 Claude Code 适配。版本 0.3.0，已在本机 Claude Code 2.1.325 验证工具结果拦截。命中时扣留结果并停止下一次推理，检测和规则加载均在本地完成。
+面向编程智能体的本地敏感信息防护项目，目前已实现 Claude Code 适配。版本 0.4.0，已在本机 Claude Code 2.1.355 验证「自动脱敏模式」与「严格阻断模式」双模式工具处理，检测、脱敏与规则加载均在本地完成。
 
 **实验性开源版本，已验证 Claude Code 工具结果配置的用户级自动加载。** 严格上下文配置仍有阻断普通任务的兼容性问题；工具结果配置可正常运行，但不检查自动上下文。详见 [验收报告](docs/acceptance.md)。
 
 项目目录、npm 包、启动脚本和 Claude 插件统一命名为 `agent-safeguard`。命令行入口为 `bin/agent-safeguard.mjs`，状态命令为 `/agent-safeguard-status`。
+
+## 自动脱敏与严格阻断双模式及规则引擎优化（0.4.0）
+
+新增 Schema 3 **双模式处置机制（`policy.mode: "redact" | "block"`）**，支持在桌面端「规则 → 处置模式」或 CLI 一键切换，规则默认使用 `action: "inherit"` 跟随全局模式，也可对单条规则显式固定 `block` / `redact` / `observe`，并新增检测器局部豁免字段 `excludeValues` 与 `excludeSuffixes`：
+
+- **自动脱敏模式（`redact`，新安装默认）**：覆盖全检测器类别（公网/指定网段 IP → `[IP_n]`、16 类平台 Token / 连接串密码 / 代码与配置密钥 → `[SECRET_n]`、私钥块 → `[PRIVATE_KEY_n]`、设备标识与物理 MAC → `[DEVICE_n]`、主机名 → `[HOST_n]`、内网域名及子域名 → `[DOMAIN_n]`、本机精确指纹 → `[IDENTITY_n]`、自定义词条 → `[CUSTOM_n]`）。已在本机 Claude Code 2.1.355 实测验证 `Bash`、`Read`、`Grep`、`Glob`、`Edit`、`Write`、纯文本 `MCP` 结果以及压缩后宿主回填文件附件（`prompt.attachment`）的本地替换与复检，不中断当前轮次继续执行；同时联动 `tool.input` 全类别代号防回写门禁（拒绝将 `[SECRET_1]` 等占位符写入磁盘或作为参数执行，且不锁死当前轮次，允许 Claude 原地改用非敏感行 `Edit` 自愈）。遇到敏感 JSON 对象键、重复键歧义 JSON 等无法安全局部替换的结构时，仅扣留该次结果，不泄露原文；扫描超时/超限等引擎异常或显式 `block` 规则仍触发暂停门禁。
+- **严格阻断模式（`block`）**：任何命中规则均直接扣留整份结果或拒绝工具执行，并立即暂停当前轮次，等待下一条安全可信用户消息恢复。
+- **规则引擎性能优化**：将凭据、设备标识与主机名三类内置字段规则合并为单遍共享词法扫描，减少非重复大源码切片分配；`exact` 与 `domain` 改为预编译分块原生多模式正则预过滤；`cidrs` / `excludeCidrs` 预编译为排序合并的 `Uint32Array` 二分表；UTF-8 字节计数增加 ASCII 快速路径，ANSI/Unicode 转义改为稀疏片段偏移映射。本机原生 `$.tool.call` 48 组负载（10 KiB–4 MiB、8/100/1000 规则、并发 1/4）全部在 200 ms 预算内完成（0 超时），其中 1 MiB / 8 规则单并发 clean p50/p95/p99 为 `3 / 3 / 4 ms`，脱敏为 `21 / 22 / 22 ms`。架构、边界与完整实测数据见 [双模式与引擎优化说明](docs/dual-mode-redaction.md)。
 
 ## 第一性误报收敛与本机身份精确同步（0.3.0）
 
@@ -153,8 +161,11 @@ IPv6 匹配从 0.1.10 起要求完整结束边界，避免将 `grep -n` 输出�
 ## 规则迭代
 
 ```sh
-npm run rules -- validate config/rules.example.json
+npm run rules -- validate config/dual-mode.json
+npm run rules -- migrate /absolute/path/to/current-rules.json local/dual-mode-draft.json --mode redact
 npm run rules -- apply /absolute/path/to/private-rules.json --user
+npm run rules -- set-mode redact --user
+npm run rules -- set-mode block --user
 npm run rules -- rollback --user
 ```
 
@@ -171,6 +182,7 @@ npm test
 npm run test:mods
 npm run test:e2e
 npm run test:recovery
+npm run test:dual-mode
 npm run bench:recovery
 npm run bench
 npm run validate

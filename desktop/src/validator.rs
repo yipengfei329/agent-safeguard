@@ -13,6 +13,8 @@ pub struct SandboxResult {
     pub count: usize,
     pub line: Option<u64>,
     pub field: Option<String>,
+    #[serde(default)]
+    pub preview: Option<String>,
 }
 
 fn execute_with_arg(text: &str, arg: Option<&str>, expression: &str) -> Result<String> {
@@ -47,15 +49,27 @@ pub fn validate(text: &str) -> Result<()> {
     execute_with_arg(text, None, "SafeguardCore.compile(JSON.parse(configText)); 'ok'").map(|_| ())
 }
 
+#[cfg(test)]
 pub fn migrate(text: &str, redact: bool) -> Result<String> {
     execute_with_arg(
         text,
         None,
         if redact {
-            "const c=JSON.parse(configText); SafeguardCore.compile(c); const ids=c.rules.filter(r=>r.action==='block'&&r.detector.kind==='ip'&&r.sources.includes('tool.result')).map(r=>r.id); const m=SafeguardCore.migrateRules(c,{redactIds:ids}); SafeguardCore.compile(m); JSON.stringify(m)"
+            "const c=JSON.parse(configText); SafeguardCore.compile(c); const ids=c.rules.filter(r=>(r.action==='block'||r.action==='inherit')&&r.detector.kind==='ip'&&r.sources.includes('tool.result')).map(r=>r.id); const m=SafeguardCore.migrateRules(c,{redactIds:ids}); SafeguardCore.compile(m); JSON.stringify(m)"
         } else {
             "const c=JSON.parse(configText); SafeguardCore.compile(c); const m=SafeguardCore.migrateRules(c); SafeguardCore.compile(m); JSON.stringify(m)"
         },
+    )
+}
+
+pub fn set_mode(text: &str, mode: &str) -> Result<String> {
+    if mode != "redact" && mode != "block" {
+        return Err("RULE_CONFIG_REJECTED");
+    }
+    execute_with_arg(
+        text,
+        Some(mode),
+        "const c=JSON.parse(configText); SafeguardCore.compile(c); const m=SafeguardCore.setProtectionMode(c,sampleText); SafeguardCore.compile(m); JSON.stringify(m)",
     )
 }
 
@@ -66,8 +80,11 @@ pub fn preview(config_text: &str, sample: &str) -> Result<SandboxResult> {
         r#"(() => {
             const e = SafeguardCore.compile(JSON.parse(configText), {diagnostics: true});
             const d = e.inspectAndTransform({result: {stdout: sampleText, stderr: '', interrupted: false}}, 'tool.result', 'Bash');
-            if (d.kind === 'pass') return JSON.stringify({kind: 'pass', rule: null, reason: null, count: 0, line: null, field: null});
-            if (d.kind === 'redacted') return JSON.stringify({kind: 'redacted', rule: 'network.address', reason: null, count: d.count || 1, line: null, field: null});
+            if (d.kind === 'pass') return JSON.stringify({kind: 'pass', rule: null, reason: null, count: 0, line: null, field: null, preview: null});
+            if (d.kind === 'redacted') {
+                const out = String(d.value?.result?.stdout ?? '').replace(/\s+/g, ' ').trim().slice(0, 180);
+                return JSON.stringify({kind: 'redacted', rule: d.rule || 'network.address', reason: null, count: d.count || 1, line: null, field: null, preview: out || null});
+            }
             const direct = e.scan(sampleText, 'tool.result', 'Bash');
             const loc = d.location || direct.location || null;
             return JSON.stringify({
@@ -76,7 +93,8 @@ pub fn preview(config_text: &str, sample: &str) -> Result<SandboxResult> {
                 reason: d.reason || direct.reason || null,
                 count: 0,
                 line: loc ? loc.line : null,
-                field: loc ? loc.field : null
+                field: loc ? loc.field : null,
+                preview: null
             });
         })()"#,
     )?;

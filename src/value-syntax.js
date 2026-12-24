@@ -43,3 +43,27 @@ export function readSourceQuoted(text) {
   const found=readQuoted(text.slice(prefix[0].length),/[rR]/.test(prefix[0]));
   return found?{...found,length:found.length+prefix[0].length}:null;
 }
+
+// Compute inner content bounds [innerStart, innerEnd) and closing delimiter
+// length for a literal already parsed by readQuoted / readSourceQuoted.
+export function sourceQuotedBounds(text,parsed) {
+  const rust=text.match(/^r(#{1,8})"/);
+  if(rust){
+    const closeLen=1+rust[1].length;
+    return {
+      innerStart:rust[0].length,
+      innerEnd:parsed.complete?parsed.length-closeLen:parsed.length,
+      delimiter:rust[0],
+      closeLength:closeLen,
+    };
+  }
+  const prefixLen=text.match(/^(?:[rRuUbB]|[rR][bB]|[bB][rR])(?=["'])/)?.[0].length??0;
+  const quote=text[prefixLen];
+  const delim=quote!=='`'&&text.startsWith(quote.repeat(3),prefixLen)?quote.repeat(3):quote;
+  return {
+    innerStart:prefixLen+delim.length,
+    innerEnd:parsed.complete?parsed.length-delim.length:parsed.length,
+    delimiter:prefixLen?text.slice(0,prefixLen)+delim:delim,
+    closeLength:delim.length,
+  };
+}

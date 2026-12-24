@@ -1,5 +1,7 @@
 import {placeholder} from './value-syntax.js';
-import {assignmentMatchers,assignmentReason} from './assignment-values.js';
+import {assignmentMatchers,assignmentReason,unifiedBuiltinFieldScan} from './assignment-values.js';
+import {credentialFieldKind} from './credential-fields.js';
+import {secretValue} from './credential-values.js';
 import ipaddr from 'ipaddr.js';
 
 const deviceShape=/^[\p{L}\p{N}][\p{L}\p{N}_.:-]*$/u;
@@ -36,4 +38,62 @@ export function createAssignmentDetector(names,minimum,kind='device') {
     allowDynamic:false,
   };
   return (text,key='',budget,syntax)=>assignmentReason(text,key,policy,budget,syntax);
+}
+
+const deviceNames='(?:serial(?:number| number)?|udid|hardware[ _]*uuid|device[_ -]?id)';
+const envNames='(?:hostname|computername|localhostname)';
+const deviceLeafRe=new RegExp('^'+deviceNames+'$','i');
+const envLeafRe=new RegExp('^'+envNames+'$','i');
+
+function extractLeaf(token){
+  const stripped=token.replace(/[ \t]*\?$/,'');
+  if((stripped[0]==='"'||stripped[0]==="'")&&stripped.at(-1)===stripped[0]){
+    const inner=stripped.slice(1,-1);
+    return inner.includes('.')||inner.startsWith('--')?'':inner;
+  }
+  return stripped.replace(/^--/,'').split('.').at(-1);
+}
+
+const ALL_UNIFIED_ENTRIES=[
+  {
+    id:'device-identifiers',
+    keyRe:new RegExp('^'+deviceNames+'$','i'),
+    classify:()=>'device',
+    classifyToken:tok=>deviceLeafRe.test(extractLeaf(tok))?'device':null,
+    accept:(value)=>{
+      value=value.trim();
+      if(value.length<6||placeholder(value)||genericDeviceWord.test(value))return false;
+      return deviceShape.test(value)||encodedDeviceShape.test(value);
+    },
+    allowDynamic:false,
+  },
+  {
+    id:'personal-environment',
+    keyRe:new RegExp('^'+envNames+'$','i'),
+    classify:name=>name.replace(/["']/g,'').split('.').at(-1).toLowerCase()==='computername'?'computer':'hostname',
+    classifyToken:tok=>{
+      const leaf=extractLeaf(tok);
+      if(!envLeafRe.test(leaf))return null;
+      return leaf.toLowerCase()==='computername'?'computer':'hostname';
+    },
+    accept:(value,role)=>{
+      value=value.trim();
+      if(value.length<2||placeholder(value)||isIPLiteral(value)||reservedHost.test(value)||genericHostWord.test(value))return false;
+      return (role==='computer'?computerShape:hostShape).test(value);
+    },
+    allowDynamic:false,
+  },
+  {
+    id:'credentials',
+    keyRe:/^[A-Za-z_$][\w$-]*$/,
+    classify:credentialFieldKind,
+    classifyToken:tok=>tok.includes(' ')?null:credentialFieldKind(tok),
+    accept:secretValue,
+    allowDynamic:true,
+  },
+];
+
+export function unifiedFieldEntries(wantedSet,text,key,budget,syntax){
+  const entries=ALL_UNIFIED_ENTRIES.filter(e=>wantedSet.has(e.id));
+  return unifiedBuiltinFieldScan(text,key,entries,budget,syntax);
 }

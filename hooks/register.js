@@ -19,6 +19,54 @@ function promptTitle(text) {
   const line=cleaned.split(/\r?\n/).map(s=>s.trim()).find(s=>s&&!s.startsWith('/'));
   return line?label(line.replace(/\s+/g,' '),60):null;
 }
+const BASH_ALLOWED=new Set(['stdout','stderr','interrupted','isImage','dangerouslyDisableSandbox','returnCodeInterpretation','noOutputExpected','memoryLimitNote','triggeredNote','staleReadFileStateHint','ghRateLimitHint']);
+const READ_FILE_ALLOWED=new Set(['filePath','content','numLines','startLine','totalLines','truncated','encoding']);
+const GREP_ALLOWED=new Set(['mode','numFiles','filenames','content','numLines','totalLines','totalFiles','count','appliedLimit','appliedOffset','truncated']);
+const GLOB_ALLOWED=new Set(['filenames','durationMs','numFiles','truncated','totalMatches','countIsComplete']);
+const EDIT_ALLOWED=new Set(['filePath','oldString','newString','originalFile','structuredPatch','userModified','replaceAll','gitDiff']);
+const WRITE_ALLOWED=new Set(['type','filePath','content','structuredPatch','originalFile','userModified','gitDiff']);
+function onlyAllowedKeys(obj,allowed){
+  return Object.keys(obj).every(k=>obj[k]==null||allowed.has(k));
+}
+// Format a verified redacted tool output without retaining host `ref` or raw `text`.
+function formatRedactedToolResult(tool,result,decision,allowExtendedTools){
+  const r=result.result;
+  const externalBash=r&&typeof r==='object'&&!onlyAllowedKeys(r,BASH_ALLOWED);
+  if(tool==='Bash'&&!externalBash&&!r?.isImage&&(result.isError&&typeof r==='string'||r&&typeof r==='object'&&typeof r.stdout==='string'&&typeof r.stderr==='string')){
+    if(result.isError)return {deny:decision.notice+'\n'+String(decision.value.text??decision.value.result)};
+    return {result:decision.value.result,context:[...(decision.value.context||[]),decision.notice]};
+  }
+  if(!allowExtendedTools)return null;
+  if(result.isError&&(typeof r==='string'||typeof result.text==='string')){
+    return {deny:decision.notice+'\n'+String(decision.value.text??decision.value.result)};
+  }
+  if(typeof r==='string'&&!result.isError){
+    return {result:decision.value.result,context:[...(decision.value.context||[]),decision.notice]};
+  }
+  if(!r||typeof r!=='object')return null;
+  if(tool==='Read'&&r.type==='text'&&onlyAllowedKeys(r,new Set(['type','file']))&&r.file&&typeof r.file==='object'&&typeof r.file.content==='string'&&onlyAllowedKeys(r.file,READ_FILE_ALLOWED)){
+    return {result:decision.value.result,context:[...(decision.value.context||[]),decision.notice]};
+  }
+  if(tool==='Grep'&&['content','files_with_matches','count'].includes(r.mode)&&Array.isArray(r.filenames)&&onlyAllowedKeys(r,GREP_ALLOWED)){
+    return {result:decision.value.result,context:[...(decision.value.context||[]),decision.notice]};
+  }
+  if(tool==='Glob'&&Array.isArray(r.filenames)&&typeof r.numFiles==='number'&&onlyAllowedKeys(r,GLOB_ALLOWED)){
+    return {result:decision.value.result,context:[...(decision.value.context||[]),decision.notice]};
+  }
+  if(tool==='Edit'&&typeof r.filePath==='string'&&Array.isArray(r.structuredPatch)&&onlyAllowedKeys(r,EDIT_ALLOWED)){
+    return {result:decision.value.result,context:[...(decision.value.context||[]),decision.notice]};
+  }
+  if(tool==='Write'&&typeof r.filePath==='string'&&typeof r.content==='string'&&onlyAllowedKeys(r,WRITE_ALLOWED)){
+    return {result:decision.value.result,context:[...(decision.value.context||[]),decision.notice]};
+  }
+  if(Array.isArray(r.content)&&r.content.length>0&&onlyAllowedKeys(r,new Set(['content','isError']))&&r.content.every(b=>b&&typeof b==='object'&&b.type==='text'&&typeof b.text==='string'&&onlyAllowedKeys(b,new Set(['type','text','annotations'])))){
+    if(result.isError||r.isError){
+      return {deny:decision.notice+'\n'+decision.value.result.content.map(b=>b.text).join('\n')};
+    }
+    return {result:decision.value.result,context:[...(decision.value.context||[]),decision.notice]};
+  }
+  return null;
+}
 async function startReports($, snapshot, lifecycle) {
   try {
     const c=await desktopConfig($);if(!c)return;
@@ -69,12 +117,13 @@ async function loadEngine($) {
   return compile(JSON.parse(raw),{diagnostics:true});
 }
 export function register(on){
-  let engine={version:defaults.ruleSetVersion,geoip:null},ready=false,blocked=false,lastRule=null,lastReason=null,lastLocation=null,initializing=null,lastEvent=null;const observed=new Set();
+  let engine={version:defaults.ruleSetVersion,schemaVersion:1,mode:'block',geoip:null},ready=false,blocked=false,lastRule=null,lastReason=null,lastLocation=null,initializing=null,lastEvent=null;const observed=new Set();
   const recovery=createSessionState();const modern=()=>engine.recovery==='next-safe-user-prompt';const locked=()=>modern()?recovery.blocked:blocked;
   const lifecycle={events:[],ended:false,timer:null,finish:null,identity:{agent:'Claude Code',hostSessionId:null,title:null,project:null,model:null,agentType:null}};let reporting=false,finalDecision=null,interception=null;const actors=new Map();
   let barrierCause=null,lastDetection=null,relatedRefusals=0;
+  const PLUGIN_VERSION='0.4.0';
   const diagnostic=()=>({cause:barrierCause||lastDetection,relatedRefusals,nextAction:nextAction({ready,blocked:locked(),modern:modern(),ended:lifecycle.ended,barrier:recovery.barrier(),recovery:recovery.snapshot(),admission:recovery.admission()}),admission:recovery.admission()});
-  const report=()=>({...(modern()?{schema:5,recovery:recovery.snapshot(),diagnostic:diagnostic()}:{}),identity:lifecycle.identity,interception,pluginVersion:'0.3.3',ready,blocked:locked(),ended:lifecycle.ended,lastEvent:finalDecision?.event||barrierCause?.event||lastEvent,ruleVersion:engine.version,lastRule:safeRule(finalDecision?.rule||barrierCause?.rule||lastRule)});
+  const report=()=>({...(modern()?{schema:5,recovery:recovery.snapshot(),diagnostic:diagnostic()}:{}),identity:lifecycle.identity,interception,pluginVersion:PLUGIN_VERSION,ready,blocked:locked(),ended:lifecycle.ended,lastEvent:finalDecision?.event||barrierCause?.event||lastEvent,ruleVersion:engine.version,lastRule:safeRule(finalDecision?.rule||barrierCause?.rule||lastRule)});
   function capture(rule,event,tool,agentId){
     lastDetection=diagnosticCause(rule,lastReason,event,tool,lastLocation);
     if(interception&&!modern())return;
@@ -109,7 +158,7 @@ export function register(on){
     return next(e);
   }).catch(()=>{ready=false;fail('initialization.failed','session.start');return {};});
   // Fixed diagnostic vocabulary is safe to display; never expose custom IDs.
-  on('command.run',{command:'agent-safeguard-status'},()=>({text:JSON.stringify({pluginVersion:'0.3.3',ready,blocked:locked(),recovery:modern()?recovery.snapshot():{state:blocked?'session-locked':'active'},diagnostic:diagnostic(),...(modern()?{promptAdmission:recovery.admission()}:{}),lastEvent:barrierCause?.event||lastEvent,ruleVersion:engine.version,geoip:engine.geoip,lastRule:safeRule(barrierCause?.rule||lastRule),lastReason:barrierCause?.reason||(lastReason?safeReason(lastReason):null),observedRules:[...new Set([...observed].map(safeRule))],coverage:'experimental-tool-and-context-guard'})}));
+  on('command.run',{command:'agent-safeguard-status'},()=>({text:JSON.stringify({pluginVersion:PLUGIN_VERSION,mode:engine.mode||'block',ready,blocked:locked(),recovery:modern()?recovery.snapshot():{state:blocked?'session-locked':'active'},diagnostic:diagnostic(),...(modern()?{promptAdmission:recovery.admission()}:{}),lastEvent:barrierCause?.event||lastEvent,ruleVersion:engine.version,geoip:engine.geoip,lastRule:safeRule(barrierCause?.rule||lastRule),lastReason:barrierCause?.reason||(lastReason?safeReason(lastReason):null),observedRules:[...new Set([...observed].map(safeRule))],coverage:'experimental-tool-and-context-guard'})}));
   on('command.run',{command:'agent-safeguard-check'},async($,e)=>{
     if(!['composer','bridge','sdk'].includes(e.origin?.kind))return {text:'SAFEGUARD_CHECK_USER_REQUIRED'};
     try{const candidate=await loadEngine($);const clean=candidate.scan('SAFEGUARD_HEALTH_PROBE','tool.result','Bash');if(clean.blocked)return {text:'SAFEGUARD_CHECK_FAILED'};
@@ -123,7 +172,15 @@ export function register(on){
     if(!ready||locked())return deny('input',locked());
     const owner=modern()?recovery.begin(e):null;if(modern()&&!owner)return deny('input',false,true);
     try{
-      if(inspect(e,'tool.input',e.tool,e.agentId).blocked){blocked=true;pause(owner,lastReason||lastRule,lastRule==='inspection.failed');notify();return deny('input');}
+      const inputCheck=inspect(e,'tool.input',e.tool,e.agentId);
+      if(inputCheck.blocked){
+        // In v3 Redact mode, non-fault input refusals (e.g. placeholder write-back)
+        // refuse only this tool execution so Claude can self-correct without pausing.
+        if(engine.schemaVersion>=3&&engine.mode==='redact'&&engine.onMatch==='redact-or-withhold'&&inputCheck.rule!=='inspection.failed'&&!inputCheck.explicitBlock){
+          notify();return deny('input');
+        }
+        blocked=true;pause(owner,lastReason||lastRule,lastRule==='inspection.failed');notify();return deny('input');
+      }
       const result=await next(e);
       if(locked()||(modern()&&!recovery.valid(owner)))return deny('result',locked(),!locked());
       const decision=engine.inspectAndTransform(result,'tool.result',e.tool);
@@ -131,22 +188,20 @@ export function register(on){
       if(decision.kind==='pass')return result;
       if(decision.kind==='redacted'){
         // Do not retain ref: it points at the host's original, unsanitized messages.
-        // Only verified synchronous Bash output shapes are enabled in this release.
-        const r=result.result;
-        const allowed=new Set(['stdout','stderr','interrupted','isImage','dangerouslyDisableSandbox','returnCodeInterpretation','noOutputExpected','memoryLimitNote','triggeredNote','staleReadFileStateHint','ghRateLimitHint']);
-        const external=r&&typeof r==='object'&&Object.keys(r).some(k=>r[k]!=null&&!allowed.has(k));
-        if(e.tool==='Bash'&&!external&&!r?.isImage&&(result.isError&&typeof r==='string'||r&&typeof r==='object'&&typeof r.stdout==='string'&&typeof r.stderr==='string')){
+        const formatted=formatRedactedToolResult(e.tool,result,decision,engine.schemaVersion>=3);
+        if(formatted){
           if(modern()&&!recovery.valid(owner))return deny('result',locked(),!locked());
           recovery.stats.redactedResults++;recovery.stats.replacements+=decision.count;notify();
-          // This host validates replacement Bash results as success records even
-          // when isError is supplied. Its supported deny branch preserves an
-          // error tool_result without fabricating a successful execution.
-          if(result.isError)return {deny:decision.notice+'\n'+String(decision.value.text??decision.value.result)};
-          return {result:decision.value.result,context:[...(decision.value.context||[]),decision.notice]};
+          return formatted;
         }
-        decision.rule='network.address';decision.reason='redaction.unsupported-result';
+        decision.rule=decision.rule||'network.address';decision.reason='redaction.unsupported-result';
       }
       lastRule=decision.rule;lastReason=decision.reason||null;lastLocation=decision.location||null;lastEvent='tool.result';capture(lastRule,lastEvent,e.tool,e.agentId);
+      // In v3 Redact mode, structural fallbacks withhold only this single tool result
+      // and allow Claude to adjust and continue, while faults and explicit blocks pause.
+      if(engine.schemaVersion>=3&&engine.mode==='redact'&&engine.onMatch==='redact-or-withhold'&&lastRule!=='inspection.failed'&&!decision.explicitBlock){
+        notify();return deny('result');
+      }
       // Return the refusal before stopping future model steps; do not abort
       // this dispatch and lose the reason to the host's cancellation placeholder.
       blocked=true;pause(owner,lastReason||lastRule,lastRule==='inspection.failed');notify();return deny('result');
@@ -191,6 +246,19 @@ export function register(on){
     if(engine.hasSource('prompt.context')&&inspect(r,'prompt.context',undefined,undefined,'prompt.attachment').blocked){blocked=true;pauseCurrent('context.blocked',true);notify();return {text:null};}
     // After compaction the host can reread a file without dispatching tool.call.
     if(e.type==='file'&&e.origin.kind==='engine'){
+      if(engine.schemaVersion>=3){
+        const decision=engine.inspectAndTransform(r,'tool.result','Read');
+        for(const id of decision.observed||[])observed.add(id);
+        if(decision.kind==='pass')return r;
+        if(decision.kind==='redacted'&&decision.value&&typeof decision.value.text==='string'){
+          recovery.stats.redactedResults++;recovery.stats.replacements+=decision.count;notify();
+          return {...decision.value,text:decision.value.text+'\n'+decision.notice};
+        }
+        lastRule=decision.rule;lastReason=decision.reason||null;lastLocation=decision.location||null;lastEvent='prompt.attachment';
+        capture(lastRule,lastEvent,'Read');
+        if(decision.rule==='inspection.failed'){blocked=true;pauseCurrent(decision.reason||decision.rule,true);}
+        notify();return {text:null};
+      }
       const checked=inspect(r,'tool.result','Read',undefined,'prompt.attachment');
       if(checked.blocked){
         if(checked.rule==='inspection.failed'){blocked=true;pauseCurrent(checked.reason||checked.rule,true);}

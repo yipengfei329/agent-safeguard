@@ -25,8 +25,24 @@ impl Document {
             .into()
     }
     pub fn is_modern(&self) -> bool {
-        self.config["schemaVersion"] == 2
+        matches!(self.config["schemaVersion"].as_u64(), Some(2 | 3))
             && self.config["policy"]["recovery"] == "next-safe-user-prompt"
+    }
+    pub fn is_dual_mode(&self) -> bool {
+        self.config["schemaVersion"] == 3
+    }
+    pub fn protection_mode(&self) -> &'static str {
+        if self.config["schemaVersion"] == 3 && self.config["policy"]["mode"] == "redact" {
+            "redact"
+        } else {
+            "block"
+        }
+    }
+    pub fn set_protection_mode(&mut self, mode: &str) -> Result<()> {
+        let text = serde_json::to_string(&self.config).map_err(|_| "RULE_CONFIG_REJECTED")?;
+        self.config = serde_json::from_str(&crate::validator::set_mode(&text, mode)?)
+            .map_err(|_| "RULE_CONFIG_REJECTED")?;
+        Ok(())
     }
     pub fn rows(&self) -> &Vec<Value> {
         self.config["rules"].as_array().expect("validated rules")
@@ -67,11 +83,24 @@ impl Document {
             return Err("LOCAL_IDENTITY_EMPTY");
         }
         let count = values.len();
+        let action = if self.is_dual_mode() {
+            "inherit"
+        } else {
+            "block"
+        };
+        let mut sources = vec!["tool.input", "tool.result", "user.prompt"];
+        if self.rows().iter().any(|r| {
+            r["sources"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|x| x == "prompt.context"))
+        }) {
+            sources.push("prompt.context");
+        }
         let rule = json!({
             "id": "personal.local-identity",
             "enabled": true,
-            "sources": ["tool.input", "tool.result", "user.prompt"],
-            "action": "block",
+            "sources": sources,
+            "action": action,
             "detector": {
                 "kind": "exact",
                 "values": values,
@@ -102,6 +131,16 @@ impl Document {
         if !self.is_modern() {
             return None;
         }
+        if self.is_dual_mode() {
+            return self
+                .rows()
+                .iter()
+                .find(|r| r["id"] == "network.address" && r["detector"]["kind"] == "ip")
+                .map(|r| {
+                    r["action"] == "redact"
+                        || (r["action"] == "inherit" && self.protection_mode() == "redact")
+                });
+        }
         if self.rows().iter().any(|r| {
             r["detector"]["kind"] == "ip"
                 && r["action"] == "redact"
@@ -121,6 +160,24 @@ impl Document {
     pub fn set_ip_output_redaction(&mut self, redact: bool) -> Result<()> {
         if !self.is_modern() {
             return Err("RECOVERY_REQUIRES_UPDATE");
+        }
+        if self.is_dual_mode() {
+            let global_redact = self.protection_mode() == "redact";
+            let target_action = if redact == global_redact {
+                "inherit"
+            } else if redact {
+                "redact"
+            } else {
+                "block"
+            };
+            if let Some(base) = self
+                .rows_mut()
+                .iter_mut()
+                .find(|r| r["id"] == "network.address" && r["detector"]["kind"] == "ip")
+            {
+                base["action"] = json!(target_action);
+            }
+            return Ok(());
         }
         if redact {
             if self.ip_output_redacted() == Some(true) {
@@ -260,11 +317,21 @@ impl Document {
         } else {
             json!({"kind": "exact", "values": [clean_value], "caseSensitive": case_sensitive})
         };
+        let default_action = if self.is_dual_mode() {
+            "inherit"
+        } else {
+            "block"
+        };
+        let action = index
+            .and_then(|i| self.rows().get(i))
+            .and_then(|r| r["action"].as_str())
+            .unwrap_or(default_action)
+            .to_owned();
         let rule = json!({
             "id": id,
             "enabled": index.and_then(|i| self.rows().get(i)).and_then(|r| r["enabled"].as_bool()).unwrap_or(true),
             "sources": ["tool.input", "tool.result", "user.prompt"],
-            "action": "block",
+            "action": action,
             "detector": detector
         });
         if let Some(i) = index {
@@ -289,7 +356,10 @@ pub fn builtin(r: &Value) -> Option<(&'static str, &'static str)> {
     {
         return Some(("IP 结果自动脱敏", "将诊断输出中的受保护 IP 替换为 [IP_1] 代号继续运行"));
     }
-    if r["action"] != "block" && r["action"] != "observe" {
+    if !matches!(
+        r["action"].as_str(),
+        Some("block" | "observe" | "redact" | "inherit")
+    ) {
         return None;
     }
     match (r["id"].as_str()?, r["detector"]["kind"].as_str()?) {
@@ -317,7 +387,7 @@ pub fn simple_exact(r: &Value) -> bool {
     }
     let mut sources = r["sources"].as_array().cloned().unwrap_or_default();
     sources.sort_by_key(|v| v.as_str().unwrap_or("").to_owned());
-    r["action"] == "block"
+    matches!(r["action"].as_str(), Some("block" | "redact" | "inherit"))
         && r.get("tools").is_none()
         && sources
             == json!(["tool.input", "tool.result", "user.prompt"])
@@ -333,7 +403,7 @@ pub fn simple_exact(r: &Value) -> bool {
 pub fn simple_domain(r: &Value) -> bool {
     let mut sources = r["sources"].as_array().cloned().unwrap_or_default();
     sources.sort_by_key(|v| v.as_str().unwrap_or("").to_owned());
-    r["action"] == "block"
+    matches!(r["action"].as_str(), Some("block" | "redact" | "inherit"))
         && r.get("tools").is_none()
         && (sources
             == json!(["tool.input", "tool.result", "user.prompt"])
@@ -357,6 +427,7 @@ pub fn editable(r: &Value) -> bool {
     builtin(r).is_some() || custom_editable(r)
 }
 impl Manager {
+    #[cfg(test)]
     pub fn recovery_draft(&self, redact: bool) -> Result<Document> {
         let mut doc = self.document()?;
         let text = serde_json::to_string(&doc.config).map_err(|_| "RULE_CONFIG_REJECTED")?;
@@ -395,7 +466,13 @@ impl Manager {
     }
     pub fn commit_document(&self, mut draft: Document) -> Result<Document> {
         let _lock = self.lock()?;
-        if draft.config["schemaVersion"] == 2 && !self.demo {
+        let schema_ver = draft.config["schemaVersion"].as_u64().unwrap_or(1);
+        if schema_ver >= 2 && !self.demo {
+            let min_version = if schema_ver >= 3 {
+                vec![0, 4, 0]
+            } else {
+                vec![0, 2, 0]
+            };
             let plugin_manifest = self
                 .market
                 .join("plugins/agent-safeguard/.claude-plugin/plugin.json");
@@ -405,7 +482,7 @@ impl Manager {
                 let manifest: Value =
                     serde_json::from_slice(&bytes).map_err(|_| "RECOVERY_REQUIRES_UPDATE")?;
                 if crate::backend::version(manifest["version"].as_str().unwrap_or(""))?
-                    < vec![0, 2, 0]
+                    < min_version
                 {
                     return Err("RECOVERY_REQUIRES_UPDATE");
                 }
@@ -481,7 +558,11 @@ mod tests {
             .iter()
             .filter(|r| r["detector"]["kind"] != "ip")
         {
-            assert!(draft.rows().contains(rule));
+            let mut expected = rule.clone();
+            if expected["action"] == "inherit" {
+                expected["action"] = json!("block");
+            }
+            assert!(draft.rows().contains(&expected));
         }
         let saved = m.commit_document(draft).unwrap();
         assert_eq!(
@@ -574,11 +655,13 @@ mod tests {
         assert_eq!(std::fs::read(m.rules_path()).unwrap(), before);
     }
     #[test]
-    fn local_identity_sync_domain_rules_ip_mode_and_sandbox_preview() {
+    fn local_identity_sync_domain_rules_dual_mode_and_sandbox_preview() {
         let d = tempfile::tempdir().unwrap();
         let m = Manager::new(true, Some(d.path().into())).unwrap();
         let mut doc = m.document().unwrap();
         assert!(doc.is_modern());
+        assert!(doc.is_dual_mode());
+        assert_eq!(doc.protection_mode(), "redact");
         assert_eq!(doc.ip_output_redacted(), Some(true));
 
         let synced = doc
@@ -594,23 +677,40 @@ mod tests {
         let pass = m.preview_sample(&saved, "const token = \"USER_PROFILE\";").unwrap();
         assert_eq!(pass.kind, "pass");
 
+        // In default Redact mode, local identity, custom domain, credentials, and CN IP all redact!
         let hit_host = m.preview_sample(&saved, "Darwin synthetic-host.local").unwrap();
-        assert_eq!(hit_host.kind, "withhold");
+        assert_eq!(hit_host.kind, "redacted");
         assert_eq!(hit_host.rule.as_deref(), Some("personal.local-identity"));
+        assert!(hit_host.preview.as_deref().unwrap_or("").contains("[IDENTITY_1]"));
 
         let hit_domain = m.preview_sample(&saved, "https://git.corp.example.invalid/repo").unwrap();
-        assert_eq!(hit_domain.kind, "withhold");
+        assert_eq!(hit_domain.kind, "redacted");
+        assert!(hit_domain.preview.as_deref().unwrap_or("").contains("[DOMAIN_1]"));
+
+        let hit_secret = m.preview_sample(&saved, "API_KEY=\"rQ7!mL2_zA9#vC4-pF8@tN6\"").unwrap();
+        assert_eq!(hit_secret.kind, "redacted");
+        assert_eq!(hit_secret.rule.as_deref(), Some("security.credentials"));
+        assert!(hit_secret.preview.as_deref().unwrap_or("").contains("[SECRET_1]"));
 
         let hit_ip = m.preview_sample(&saved, "2026/01/15 12:00:00 dial tcp 1.0.1.7:443: timeout").unwrap();
         assert_eq!(hit_ip.kind, "redacted");
         assert_eq!(hit_ip.count, 1);
 
-        let mut block_ip = saved.clone();
-        block_ip.set_ip_output_redaction(false).unwrap();
-        let block_ip = m.commit_document(block_ip).unwrap();
-        assert_eq!(block_ip.ip_output_redacted(), Some(false));
-        let blocked_ip = m.preview_sample(&block_ip, "peer=1.0.1.7").unwrap();
-        assert_eq!(blocked_ip.kind, "withhold");
-        assert_eq!(blocked_ip.rule.as_deref(), Some("network.address"));
+        // Switching global mode to Block immediately turns all categories into strict withholding!
+        let mut strict_doc = saved.clone();
+        strict_doc.set_protection_mode("block").unwrap();
+        let strict_doc = m.commit_document(strict_doc).unwrap();
+        assert_eq!(strict_doc.protection_mode(), "block");
+        assert_eq!(strict_doc.ip_output_redacted(), Some(false));
+
+        for (probe, expected_rule) in [
+            ("Darwin synthetic-host.local", Some("personal.local-identity")),
+            ("API_KEY=\"rQ7!mL2_zA9#vC4-pF8@tN6\"", Some("security.credentials")),
+            ("peer=1.0.1.7", Some("network.address")),
+        ] {
+            let blocked = m.preview_sample(&strict_doc, probe).unwrap();
+            assert_eq!(blocked.kind, "withhold", "{probe}");
+            assert_eq!(blocked.rule.as_deref(), expected_rule, "{probe}");
+        }
     }
 }

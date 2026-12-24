@@ -41,7 +41,7 @@ const fakeJwtSig=/^(?:sig(?:nature)?|fake|mock|test|dummy|example|placeholder|in
 
 export function secretValue(value, name='', budget=()=>{}) {
   value=value.trim();
-  const password=/pass(?:word|wd)/i.test(name);
+  const password=name==='token'?false:name==='password'||/pass(?:word|wd)/i.test(name);
   if(value.length<8||placeholder(value)||labelEvidence(value,password))return false;
   if(value.includes('${')||value.includes('{{')){
     for(const part of templateLiterals(value,budget))if(secretValue(part,name,budget))return true;

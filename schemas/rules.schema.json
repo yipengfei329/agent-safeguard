@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Agent Safeguard rules v1/v2",
-  "description": "Locally validated rule configuration; CIDR ranges are compiled at load time.",
+  "title": "Agent Safeguard rules v1/v2/v3",
+  "description": "Locally validated rule configuration; CIDR ranges and multi-pattern automatons are compiled at load time.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -18,7 +18,8 @@
     "schemaVersion": {
       "enum": [
         1,
-        2
+        2,
+        3
       ]
     },
     "ruleSetVersion": {
@@ -35,8 +36,17 @@
         "onUnsupportedContent"
       ],
       "properties": {
+        "mode": {
+          "enum": [
+            "redact",
+            "block"
+          ]
+        },
         "onMatch": {
-          "const": "withhold-and-stop-turn"
+          "enum": [
+            "withhold-and-stop-turn",
+            "redact-or-withhold"
+          ]
         },
         "onInspectionFailure": {
           "const": "block"
@@ -159,7 +169,8 @@
           "enum": [
             "block",
             "observe",
-            "redact"
+            "redact",
+            "inherit"
           ]
         },
         "detector": {
@@ -252,6 +263,9 @@
                 },
                 "caseSensitive": {
                   "type": "boolean"
+                },
+                "excludeValues": {
+                  "$ref": "#/$defs/values"
                 }
               }
             },
@@ -267,6 +281,9 @@
                   "const": "domain"
                 },
                 "suffixes": {
+                  "$ref": "#/$defs/values"
+                },
+                "excludeSuffixes": {
                   "$ref": "#/$defs/values"
                 }
               }
@@ -288,6 +305,9 @@
                     "device-identifiers",
                     "personal-environment"
                   ]
+                },
+                "excludeValues": {
+                  "$ref": "#/$defs/values"
                 }
               }
             }
@@ -308,9 +328,23 @@
       "then": {
         "properties": {
           "policy": {
+            "properties": {
+              "onMatch": {
+                "const": "withhold-and-stop-turn"
+              }
+            },
             "not": {
-              "required": [
-                "recovery"
+              "anyOf": [
+                {
+                  "required": [
+                    "recovery"
+                  ]
+                },
+                {
+                  "required": [
+                    "mode"
+                  ]
+                }
               ]
             }
           },
@@ -341,6 +375,48 @@
         "properties": {
           "policy": {
             "required": [
+              "recovery"
+            ],
+            "properties": {
+              "onMatch": {
+                "const": "withhold-and-stop-turn"
+              }
+            },
+            "not": {
+              "required": [
+                "mode"
+              ]
+            }
+          },
+          "rules": {
+            "items": {
+              "properties": {
+                "action": {
+                  "enum": [
+                    "block",
+                    "observe",
+                    "redact"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schemaVersion": {
+            "const": 3
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "policy": {
+            "required": [
+              "mode",
               "recovery"
             ]
           }

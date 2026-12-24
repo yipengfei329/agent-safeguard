@@ -10,8 +10,8 @@ use std::{
 };
 
 pub const PLUGIN_ID: &str = "agent-safeguard@agent-safeguard-local";
-pub const BUNDLED_VERSION: &str = "0.3.3";
-pub const DEFAULT_RULES: &str = include_str!("../../config/redact-results.json");
+pub const BUNDLED_VERSION: &str = "0.4.0";
+pub const DEFAULT_RULES: &str = include_str!("../../config/dual-mode.json");
 const MAX_BYTES: usize = 1_048_576;
 pub type Result<T> = std::result::Result<T, &'static str>;
 

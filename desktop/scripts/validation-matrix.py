@@ -23,12 +23,24 @@ for name,change in [
  ('redact-input',lambda c:next(r for r in c['rules'] if r['action']=='redact').update(sources=['user.prompt'])),
  ('redact-credential',lambda c:next(r for r in c['rules'] if r['action']=='redact').update(detector={'kind':'builtin','name':'credentials'})),
  ('missing-recovery',lambda c:c['policy'].pop('recovery')),
+ ('v2-disallow-inherit',lambda c:c['rules'][0].update(action='inherit')),
 ]:
  cfg=copy.deepcopy(v2);change(cfg);cases.append((name,cfg))
+v3=json.loads((root/'config/dual-mode.json').read_text())
+cases.append(('valid-dual-mode-redact',v3))
+for name,change in [
+ ('valid-dual-mode-block',lambda c:c['policy'].update(mode='block',onMatch='withhold-and-stop-turn')),
+ ('valid-v3-exclude-values',lambda c:c['rules'][3]['detector'].update(excludeValues=['SYNTHETIC_SAFE_FIXTURE'])),
+ ('valid-v3-exclude-suffixes',lambda c:c['rules'][5]['detector'].update(excludeSuffixes=['public.private.example.invalid'])),
+ ('invalid-v3-exclude-domain',lambda c:c['rules'][5]['detector'].update(excludeSuffixes=['bad_domain'])),
+ ('invalid-v3-missing-mode',lambda c:c['policy'].pop('mode')),
+ ('invalid-v3-unknown-mode',lambda c:c['policy'].update(mode='invalid')),
+]:
+ cfg=copy.deepcopy(v3);change(cfg);cases.append((name,cfg))
 node="import {compile} from './dist/core.js';import {readFileSync} from 'node:fs';try{compile(JSON.parse(readFileSync(0,'utf8')))}catch{process.exitCode=2}"
 for name,cfg in cases:
  text=json.dumps(cfg)
  reference=subprocess.run(['node','--input-type=module','-e',node],cwd=root,input=text,text=True,capture_output=True)
  native=subprocess.run([str(exe),'--backend','validate'],cwd=root,input=text,text=True,capture_output=True)
- assert (reference.returncode==0)==json.loads(native.stdout)['ok'],name
+ assert (reference.returncode==0)==json.loads(native.stdout)['ok'],(name,reference.returncode,native.stdout)
 print(f'PASS: {len(cases)} validation cases agree with the original Node engine')

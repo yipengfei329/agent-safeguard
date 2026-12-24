@@ -10,7 +10,7 @@ const plugin=resolve(market,'plugins/agent-safeguard');
 const config=resolve(plugin,'local/rules.json');
 mkdirSync(dirname(config),{recursive:true,mode:0o700});
 if(!existsSync(config)){
- const fresh=JSON.parse(readFileSync(resolve(root,'config/redact-results.json'),'utf8'));
+ const fresh=JSON.parse(readFileSync(resolve(root,'config/dual-mode.json'),'utf8'));
  fresh.rules=fresh.rules.filter(r=>!r.id.startsWith('personal.synthetic-'));
  writeFileSync(config,JSON.stringify(fresh,null,2)+'\n',{mode:0o600});
 }
