@@ -10,7 +10,7 @@ use std::{
 };
 
 pub const PLUGIN_ID: &str = "agent-safeguard@agent-safeguard-local";
-pub const BUNDLED_VERSION: &str = "0.3.2";
+pub const BUNDLED_VERSION: &str = "0.3.3";
 pub const DEFAULT_RULES: &str = include_str!("../../config/redact-results.json");
 const MAX_BYTES: usize = 1_048_576;
 pub type Result<T> = std::result::Result<T, &'static str>;
@@ -593,6 +593,13 @@ pub fn collect_local_identity(demo: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // A stale constant makes the app refuse its own plugin as a downgrade.
+    #[test]
+    fn bundled_version_matches_embedded_manifest() {
+        let manifest: Value =
+            serde_json::from_str(include_str!("../../.claude-plugin/plugin.json")).unwrap();
+        assert_eq!(manifest["version"].as_str(), Some(BUNDLED_VERSION));
+    }
     #[test]
     fn demo_never_changes_harness() {
         let m = Manager::new(true, Some(PathBuf::from("unused"))).unwrap();
